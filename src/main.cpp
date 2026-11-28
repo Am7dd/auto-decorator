@@ -101,7 +101,7 @@ namespace autodeco {
             }
 
             if (tiles.empty() && hazards.empty()) {
-                Notification::create("Auto Deco : aucun bloc ou pique trouvé", NotificationIcon::Warning)->show();
+                Notification::create("Auto Deco : aucun bloc ou pique trouve", NotificationIcon::Warning)->show();
                 return;
             }
 
@@ -157,7 +157,7 @@ namespace autodeco {
             }
 
             // 5) Résumé
-            auto msg = fmt::format("Auto Deco : {} objets ajoutés", m_placed);
+            auto msg = fmt::format("Auto Deco : {} objets ajoutes", m_placed);
             Notification::create(msg, m_placed > 0 ? NotificationIcon::Success : NotificationIcon::Warning)->show();
 
             if (!m_badIDs.empty()) {
@@ -165,7 +165,7 @@ namespace autodeco {
                 for (int id : m_badIDs) ids += std::to_string(id) + " ";
                 FLAlertLayer::create(
                     "Auto Decorator",
-                    fmt::format("Ces IDs ne sont pas de la déco pure et ont été ignorés :\n<cy>{}</c>\nChange-les dans les réglages du mod.", ids),
+                    fmt::format("Ces IDs ne sont pas de la deco pure et ont ete ignores :\n<cy>{}</c>\nChange-les dans les reglages du mod.", ids),
                     "OK"
                 )->show();
             }
@@ -240,8 +240,8 @@ class $modify(AutoDecoPauseLayer, EditorPauseLayer) {
         auto lel = m_editorLayer;
         createQuickPopup(
             "Auto Decorator",
-            "Ajouter de la déco automatiquement sur tout le level ?\n<cy>Ctrl+Z</c> pour annuler.",
-            "Annuler", "Décorer",
+            "Ajouter de la deco automatiquement sur tout le level ?\n<cy>Ctrl+Z</c> pour annuler.",
+            "Annuler", "Decorer",
             [lel](auto, bool confirmed) {
                 if (!confirmed) return;
                 autodeco::Decorator(lel, autodeco::loadConfig()).run();
