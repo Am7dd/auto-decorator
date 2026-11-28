@@ -3,6 +3,10 @@
 
 #include <algorithm>
 #include <climits>
+#include <cstdio>
+#include <fstream>
+#include <map>
+#include <tuple>
 #include <cmath>
 #include <random>
 #include <sstream>
@@ -197,8 +201,8 @@ namespace autodeco {
         void place(int id, CCPoint pos, float rotation, float scale) {
             if (id <= 0 || full() || m_badIDs.count(id)) return;
 
-            // undo = true : Ctrl+Z fonctionne dans l'éditeur
-            auto obj = m_lel->createObject(id, pos, true);
+            // 3e parametre = noUndo : false => Ctrl+Z fonctionne
+            auto obj = m_lel->createObject(id, pos, false);
             if (!obj) {
                 m_badIDs.insert(id);
                 return;
@@ -219,6 +223,342 @@ namespace autodeco {
         }
     };
 
+
+    // =====================================================================
+    //  MODE TEMPLATE : le mod apprend la deco d'un level, puis la reapplique
+    // =====================================================================
+
+    struct V2 { float x, y; };
+
+    // rotation de s*90 degres dans le sens horaire (axe y vers le haut)
+    static V2 rotCW(V2 v, int s) {
+        switch (((s % 4) + 4) % 4) {
+            case 1: return {v.y, -v.x};
+            case 2: return {-v.x, -v.y};
+            case 3: return {-v.y, v.x};
+            default: return v;
+        }
+    }
+
+    // cotes : 0 = haut, 1 = droite, 2 = bas, 3 = gauche
+    static const int NX[4] = {0, 1, 0, -1};   // normale (vers l'exterieur)
+    static const int NY[4] = {1, 0, -1, 0};
+    static const int TX[4] = {1, 0, -1, 0};   // tangente (le long du bord)
+    static const int TY[4] = {0, -1, 0, 1};
+
+    using TileSet = std::unordered_set<uint64_t>;
+
+    static bool has(TileSet const& set, int x, int y) { return set.count(tileKey(x, y)) > 0; }
+    static int tileOf(float v) { return static_cast<int>(std::floor(v / TILE)); }
+    static float centerOf(int t) { return t * TILE + TILE / 2; }
+
+    static float normAngle(float a) {
+        a = std::fmod(a, 360.f);
+        if (a > 180.f) a -= 360.f;
+        if (a <= -180.f) a += 360.f;
+        return a;
+    }
+
+    static std::string num(float v) {
+        char b[48];
+        std::snprintf(b, sizeof(b), "%.2f", v);
+        return b;
+    }
+
+    struct Piece {
+        float dx = 0, dy = 0, rot = 0;
+        std::string base; // chaine d'objet GD sans position / rotation / groupes
+    };
+    struct Instance {
+        int ctx = 0; // bit0 : le bord continue a gauche, bit1 : a droite
+        std::vector<Piece> pieces;
+    };
+
+    static std::vector<Instance> g_tpl;
+    static bool g_tplLoaded = false;
+
+    // GD 2.2 : getSaveString prend (ou non) un GJBaseGameLayer* selon la version des bindings
+    template <class T>
+    static std::string objSaveString(T* obj, LevelEditorLayer* lel) {
+        if constexpr (requires { obj->getSaveString(lel); }) {
+            return static_cast<std::string>(obj->getSaveString(lel));
+        } else {
+            return static_cast<std::string>(obj->getSaveString());
+        }
+    }
+
+    struct Parsed {
+        std::string base;
+        float rot = 0;
+        bool ok = false;
+    };
+
+    // enleve x(2), y(3), groupes(57) ; garde tout le reste (couleurs, z-layer, echelle...)
+    static Parsed parseObjString(std::string s) {
+        Parsed r;
+        while (!s.empty() && (s.back() == ';' || s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
+        std::vector<std::string> tok;
+        std::stringstream ss(s);
+        std::string t;
+        while (std::getline(ss, t, ',')) tok.push_back(t);
+        if (tok.size() < 2) return r;
+        std::string out;
+        for (size_t i = 0; i + 1 < tok.size(); i += 2) {
+            int k = 0;
+            try { k = std::stoi(tok[i]); } catch (...) { continue; }
+            if (k == 2 || k == 3 || k == 57) continue;
+            if (k == 6) {
+                try { r.rot = std::stof(tok[i + 1]); } catch (...) {}
+                continue;
+            }
+            if (!out.empty()) out += ',';
+            out += tok[i] + "," + tok[i + 1];
+        }
+        r.base = out;
+        r.ok = !out.empty();
+        return r;
+    }
+
+    static int contextFor(TileSet const& solid, int tx, int ty, int s) {
+        auto cont = [&](int sign) {
+            int ax = tx + sign * TX[s], ay = ty + sign * TY[s];
+            return has(solid, ax, ay) && !has(solid, ax + NX[s], ay + NY[s]);
+        };
+        return (cont(-1) ? 1 : 0) | (cont(1) ? 2 : 0);
+    }
+
+    static std::filesystem::path tplPath() {
+        return Mod::get()->getSaveDir() / "template.txt";
+    }
+
+    static void saveTpl() {
+        std::ofstream f(tplPath(), std::ios::trunc);
+        if (!f) return;
+        f << "TPL1\n";
+        char buf[96];
+        for (auto const& in : g_tpl) {
+            f << "I " << in.ctx << "\n";
+            for (auto const& p : in.pieces) {
+                std::snprintf(buf, sizeof(buf), "%.3f %.3f %.3f", p.dx, p.dy, p.rot);
+                f << "O " << buf << " " << p.base << "\n";
+            }
+        }
+    }
+
+    static void loadTpl() {
+        if (g_tplLoaded) return;
+        g_tplLoaded = true;
+        g_tpl.clear();
+        std::ifstream f(tplPath());
+        if (!f) return;
+        std::string line;
+        std::getline(f, line); // en-tete
+        while (std::getline(f, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.rfind("I ", 0) == 0) {
+                Instance in;
+                try { in.ctx = std::stoi(line.substr(2)); } catch (...) {}
+                g_tpl.push_back(std::move(in));
+            } else if (line.rfind("O ", 0) == 0 && !g_tpl.empty()) {
+                std::istringstream is(line.substr(2));
+                Piece p;
+                if (!(is >> p.dx >> p.dy >> p.rot)) continue;
+                std::getline(is, p.base);
+                if (!p.base.empty() && p.base.front() == ' ') p.base.erase(0, 1);
+                if (!p.base.empty()) g_tpl.back().pieces.push_back(std::move(p));
+            }
+        }
+    }
+
+    static void notify(std::string const& msg, NotificationIcon icon) {
+        Notification::create(msg, icon)->show();
+    }
+
+    // ------------------------------ APPRENDRE ------------------------------
+    static void learnFromSelection(LevelEditorLayer* lel) {
+        auto ui = lel ? lel->m_editorUI : nullptr;
+        auto sel = ui ? ui->getSelectedObjects() : nullptr;
+        if (!sel || sel->count() == 0) {
+            notify("Learn : selectionne d'abord de la deco", NotificationIcon::Warning);
+            return;
+        }
+
+        // tous les blocs solides du level (selectionnes ou non) servent d'ancrage
+        TileSet solid;
+        for (auto obj : CCArrayExt<GameObject*>(lel->m_objects)) {
+            if (!obj || obj->m_objectType != GameObjectType::Solid) continue;
+            auto p = obj->getPosition();
+            solid.insert(tileKey(tileOf(p.x), tileOf(p.y)));
+        }
+        if (solid.empty()) {
+            notify("Learn : aucun bloc solide dans le level", NotificationIcon::Warning);
+            return;
+        }
+
+        std::map<std::tuple<int, int, int>, std::vector<Piece>> groups;
+        int used = 0, skipped = 0;
+
+        for (auto obj : CCArrayExt<GameObject*>(sel)) {
+            if (!obj || obj->m_objectType != GameObjectType::Decoration) { ++skipped; continue; }
+            auto p = obj->getPosition();
+            int tx = tileOf(p.x), ty = tileOf(p.y);
+
+            // bloc le plus proche
+            int bx = 0, by = 0;
+            float bestD2 = 1e18f;
+            bool found = false;
+            for (int ax = tx - 3; ax <= tx + 3; ++ax) {
+                for (int ay = ty - 3; ay <= ty + 3; ++ay) {
+                    if (!has(solid, ax, ay)) continue;
+                    float dx = p.x - centerOf(ax), dy = p.y - centerOf(ay);
+                    float d2 = dx * dx + dy * dy;
+                    if (d2 < bestD2) { bestD2 = d2; bx = ax; by = ay; found = true; }
+                }
+            }
+            if (!found || bestD2 > 75.f * 75.f) { ++skipped; continue; }
+
+            V2 off{p.x - centerOf(bx), p.y - centerOf(by)};
+
+            // bord auquel la deco est accrochee (bord expose le plus proche de la direction de la deco)
+            int bestS = -1;
+            float bestScore = 0.f;
+            for (int s = 0; s < 4; ++s) {
+                if (has(solid, bx + NX[s], by + NY[s])) continue;
+                float sc = off.x * NX[s] + off.y * NY[s];
+                if (sc > bestScore) { bestScore = sc; bestS = s; }
+            }
+            if (bestS < 0) { ++skipped; continue; }
+
+            auto parsed = parseObjString(objSaveString(obj, lel));
+            if (!parsed.ok) { ++skipped; continue; }
+
+            // on ramene tout dans le repere "bord du haut"
+            V2 canon = rotCW(off, 4 - bestS);
+            Piece piece;
+            piece.dx = canon.x;
+            piece.dy = canon.y;
+            piece.rot = normAngle(parsed.rot - bestS * 90.f);
+            piece.base = parsed.base;
+            groups[{bx, by, bestS}].push_back(std::move(piece));
+            ++used;
+        }
+
+        if (groups.empty()) {
+            notify("Learn : aucune deco proche d'un bloc", NotificationIcon::Warning);
+            return;
+        }
+
+        loadTpl();
+        if (!Mod::get()->getSettingValue<bool>("tpl-append")) g_tpl.clear();
+        for (auto& [key, pieces] : groups) {
+            Instance in;
+            in.ctx = contextFor(solid, std::get<0>(key), std::get<1>(key), std::get<2>(key));
+            in.pieces = std::move(pieces);
+            g_tpl.push_back(std::move(in));
+        }
+        saveTpl();
+
+        notify(
+            fmt::format("Learn : {} objets, {} groupes (ignores : {})", used, groups.size(), skipped),
+            NotificationIcon::Success
+        );
+    }
+
+    // ------------------------------ APPLIQUER ------------------------------
+    static void applyTemplate(LevelEditorLayer* lel) {
+        if (!lel) return;
+        loadTpl();
+        if (g_tpl.empty()) {
+            notify("Apply : aucun modele, fais Learn d'abord", NotificationIcon::Warning);
+            return;
+        }
+
+        auto m = Mod::get();
+        int density = static_cast<int>(m->getSettingValue<int64_t>("tpl-density"));
+        int maxObjects = static_cast<int>(m->getSettingValue<int64_t>("tpl-max-objects"));
+        bool skipDecorated = m->getSettingValue<bool>("tpl-skip-decorated");
+        unsigned seed = static_cast<unsigned>(m->getSettingValue<int64_t>("seed"));
+
+        TileSet solid, selSolid, decoTiles;
+        std::vector<std::pair<int, int>> tiles;
+
+        if (auto ui = lel->m_editorUI) {
+            if (auto sel = ui->getSelectedObjects()) {
+                for (auto obj : CCArrayExt<GameObject*>(sel)) {
+                    if (!obj || obj->m_objectType != GameObjectType::Solid) continue;
+                    auto p = obj->getPosition();
+                    selSolid.insert(tileKey(tileOf(p.x), tileOf(p.y)));
+                }
+            }
+        }
+
+        for (auto obj : CCArrayExt<GameObject*>(lel->m_objects)) {
+            if (!obj) continue;
+            auto p = obj->getPosition();
+            int tx = tileOf(p.x), ty = tileOf(p.y);
+            if (obj->m_objectType == GameObjectType::Solid) {
+                if (solid.insert(tileKey(tx, ty)).second) tiles.emplace_back(tx, ty);
+            } else if (obj->m_objectType == GameObjectType::Decoration) {
+                decoTiles.insert(tileKey(tx, ty));
+            }
+        }
+
+        if (tiles.empty()) {
+            notify("Apply : aucun bloc solide dans le level", NotificationIcon::Warning);
+            return;
+        }
+
+        std::mt19937 rng(seed ? seed : std::random_device{}());
+        auto rngInt = [&](int a, int b) { return std::uniform_int_distribution<int>(a, b)(rng); };
+
+        std::string out;
+        int placed = 0;
+        bool onlySel = !selSolid.empty();
+
+        for (auto const& [tx, ty] : tiles) {
+            if (placed >= maxObjects) break;
+            if (onlySel && !has(selSolid, tx, ty)) continue;
+
+            for (int s = 0; s < 4 && placed < maxObjects; ++s) {
+                if (has(solid, tx + NX[s], ty + NY[s])) continue; // bord non expose
+                if (skipDecorated && (has(decoTiles, tx, ty) || has(decoTiles, tx + NX[s], ty + NY[s]))) continue;
+                if (rngInt(0, 99) >= density) continue;
+
+                int ctx = contextFor(solid, tx, ty, s);
+                std::vector<size_t> match;
+                for (size_t i = 0; i < g_tpl.size(); ++i) {
+                    if (g_tpl[i].ctx == ctx) match.push_back(i);
+                }
+                if (match.empty()) {
+                    for (size_t i = 0; i < g_tpl.size(); ++i) match.push_back(i);
+                }
+                auto const& inst = g_tpl[match[rngInt(0, static_cast<int>(match.size()) - 1)]];
+
+                for (auto const& pc : inst.pieces) {
+                    V2 r = rotCW({pc.dx, pc.dy}, s);
+                    float x = centerOf(tx) + r.x;
+                    float y = centerOf(ty) + r.y;
+                    float rot = std::fmod(pc.rot + s * 90.f + 720.f, 360.f);
+
+                    out += pc.base;
+                    out += ",2," + num(x) + ",3," + num(y);
+                    if (std::fabs(rot) > 0.001f) out += ",6," + num(rot);
+                    out += ";";
+                    ++placed;
+                }
+            }
+        }
+
+        if (placed == 0) {
+            notify("Apply : aucun emplacement libre (essaie de baisser 'Ignorer deja decore')", NotificationIcon::Warning);
+            return;
+        }
+
+        // noUndo = false : Ctrl+Z fonctionne ; noLimit = true
+        lel->createObjectsFromString(out, false, true);
+        notify(fmt::format("Apply : {} objets ajoutes", placed), NotificationIcon::Success);
+    }
+
 } // namespace autodeco
 
 class $modify(AutoDecoPauseLayer, EditorPauseLayer) {
@@ -226,26 +566,33 @@ class $modify(AutoDecoPauseLayer, EditorPauseLayer) {
         if (!EditorPauseLayer::init(editor)) return false;
 
         auto winSize = CCDirector::get()->getWinSize();
-        auto spr = ButtonSprite::create("Auto Deco");
-        auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(AutoDecoPauseLayer::onAutoDeco));
-
         auto menu = CCMenu::create();
-        menu->addChild(btn);
-        menu->setPosition({winSize.width - 70.f, 30.f});
+
+        auto add = [&](char const* label, SEL_MenuHandler cb, float y) {
+            auto spr = ButtonSprite::create(label);
+            spr->setScale(0.8f);
+            auto btn = CCMenuItemSpriteExtra::create(spr, this, cb);
+            btn->setPosition({0.f, y});
+            menu->addChild(btn);
+        };
+        add("Learn", menu_selector(AutoDecoPauseLayer::onLearn), 72.f);
+        add("Apply", menu_selector(AutoDecoPauseLayer::onApply), 38.f);
+        add("Random", menu_selector(AutoDecoPauseLayer::onRandom), 4.f);
+
+        menu->setPosition({winSize.width - 60.f, 30.f});
         this->addChild(menu, 10);
         return true;
     }
 
-    void onAutoDeco(CCObject*) {
-        auto lel = m_editorLayer;
-        createQuickPopup(
-            "Auto Decorator",
-            "Ajouter de la deco automatiquement sur tout le level ?\n<cy>Ctrl+Z</c> pour annuler.",
-            "Annuler", "Decorer",
-            [lel](auto, bool confirmed) {
-                if (!confirmed) return;
-                autodeco::Decorator(lel, autodeco::loadConfig()).run();
-            }
-        );
+    void onLearn(CCObject*) {
+        autodeco::learnFromSelection(m_editorLayer);
+    }
+
+    void onApply(CCObject*) {
+        autodeco::applyTemplate(m_editorLayer);
+    }
+
+    void onRandom(CCObject*) {
+        autodeco::Decorator(m_editorLayer, autodeco::loadConfig()).run();
     }
 };
