@@ -8,9 +8,9 @@
 	},
 	"id": "toi.auto-decorator",
 	"name": "Auto Decorator",
-	"version": "v1.0.1",
+	"version": "v1.1.0",
 	"developer": "Toi",
-	"description": "Décore automatiquement ton level depuis l'éditeur (bouton dans le menu pause).",
+	"description": "Apprend la deco d'un level (Learn) puis la reapplique sur tes blocs (Apply). Mode aleatoire (Random) aussi.",
 	"settings": {
 		"density": {
 			"name": "Densité des bords",
@@ -19,7 +19,40 @@
 			"default": 40,
 			"min": 0,
 			"max": 100,
-			"control": { "slider": true }
+			"control": {
+				"slider": true
+			}
+		},
+		"tpl-density": {
+			"name": "Apply : densite des bords",
+			"description": "Probabilite (en %) de decorer chaque bord de bloc expose avec le modele appris.",
+			"type": "int",
+			"default": 70,
+			"min": 0,
+			"max": 100,
+			"control": {
+				"slider": true
+			}
+		},
+		"tpl-skip-decorated": {
+			"name": "Apply : ignorer les bords deja decores",
+			"description": "Evite de superposer de la deco sur des blocs qui en ont deja.",
+			"type": "bool",
+			"default": true
+		},
+		"tpl-append": {
+			"name": "Learn : ajouter au modele",
+			"description": "Si active, Learn ajoute au modele existant au lieu de le remplacer.",
+			"type": "bool",
+			"default": false
+		},
+		"tpl-max-objects": {
+			"name": "Apply : objets max",
+			"description": "Limite de securite pour ne pas lagger l'editeur.",
+			"type": "int",
+			"default": 5000,
+			"min": 10,
+			"max": 50000
 		},
 		"fill-density": {
 			"name": "Densité du remplissage",
@@ -28,7 +61,9 @@
 			"default": 8,
 			"min": 0,
 			"max": 100,
-			"control": { "slider": true }
+			"control": {
+				"slider": true
+			}
 		},
 		"max-objects": {
 			"name": "Objets max par passage",
