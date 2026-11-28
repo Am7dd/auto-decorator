@@ -104,7 +104,7 @@
 		"ids-fill": {
 			"name": "IDs déco (remplissage)",
 			"type": "string",
-			"default": "20,21,22"
+			"default": "20,21"
 		}
 	}
 }
